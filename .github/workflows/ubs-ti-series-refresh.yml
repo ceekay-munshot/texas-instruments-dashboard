@@ -1,0 +1,157 @@
+name: UBS TI Series Refresh
+
+# Phase 29 — keeps the UBS Evidence Lab series behind the trend gap-fill fresh.
+#
+# Why this exists:
+#   TI's Store API has rejected our credentials since October 2026, so trend
+#   rows ending after the last good TI capture (2026-10-04) have no own-data
+#   source. The dashboard fills those blank cells from UBS Evidence Lab's
+#   "Electronics Distributor Inventory Monitor" — Texas Instruments,
+#   "like for like price index" (see webapp/src/sources/ubsGapFill.ts). UBS
+#   publishes new weeks every couple of weeks; this job picks them up.
+#
+# What it does:
+#   1. Pages through the UBS rows for Texas Instruments / like for like price
+#      index / subcategory level (about 4k rows, 1000 per page).
+#   2. Reduces them to { setName, periodEndDate, metricValue } from 2026-04-11
+#      onward (the bundled history already covers everything before that).
+#   3. POSTs the result to /api/ubs/ti-series/ingest, which validates it and
+#      stores it in KV. A payload that is truncated, older than what the
+#      dashboard already has, or the wrong metric is REJECTED there, so a bad
+#      pull can never replace good data — the dashboard keeps its last copy.
+#
+# Where the UBS data is read from:
+#   The UBS API key lives in the google-dash Pages project, which already
+#   exposes this dataset through a read-only endpoint. This job only READS
+#   that endpoint — nothing is written to google-dash, and no UBS key is
+#   needed in this repo.
+#
+# Same split as the catalog ingest: the Action does the fetch + reduce, the
+# Worker does a small validated write (keeps the Worker inside free-tier CPU).
+#
+# Required GitHub Actions secret:
+#   SNAPSHOT_CAPTURE_SECRET — same secret the other capture workflows use.
+
+on:
+  schedule:
+    - cron: '41 9 * * *'   # 09:41 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ubs-ti-series-refresh
+  cancel-in-progress: false
+
+env:
+  BASE_URL: https://texas-instruments-dashboard-final.pages.dev
+  UBS_SOURCE_URL: https://google-dash-git.pages.dev/api/ubs/dataset/electronics_distributor_inventory
+  UBS_ENTITY: Texas Instruments
+  UBS_METRIC: like for like price index
+  SERIES_FLOOR: '2026-04-11'
+  PAGE_SIZE: '1000'
+  MAX_PAGES: '12'
+
+jobs:
+  refresh:
+    name: Pull UBS TI like-for-like index and store it
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate SNAPSHOT_CAPTURE_SECRET is configured
+        env:
+          CAPTURE_SECRET: ${{ secrets.SNAPSHOT_CAPTURE_SECRET }}
+        run: |
+          if [ -z "${CAPTURE_SECRET:-}" ]; then
+            echo "::error::Repository secret SNAPSHOT_CAPTURE_SECRET is not set."
+            exit 1
+          fi
+
+      - name: Fetch UBS rows (paged, with retries)
+        run: |
+          set -uo pipefail
+          mkdir -p pages
+          offset=0
+          page=0
+          while [ "${page}" -lt "${MAX_PAGES}" ]; do
+            out="pages/page_${page}.json"
+            ok=0
+            # UBS is slow and sometimes times out; back off instead of hammering it.
+            for wait in 0 20 60 120; do
+              [ "${wait}" -gt 0 ] && sleep "${wait}"
+              http_code="$(curl -sS -G -o "${out}" -w '%{http_code}' --max-time 90 \
+                --data-urlencode "mode=data" \
+                --data-urlencode "entityName=${UBS_ENTITY}" \
+                --data-urlencode "metric=${UBS_METRIC}" \
+                --data-urlencode "setType=subcategory" \
+                --data-urlencode "limit=${PAGE_SIZE}" \
+                --data-urlencode "offset=${offset}" \
+                "${UBS_SOURCE_URL}" || echo 000)"
+              if [ "${http_code}" = "200" ] && [ "$(jq -r '.ok // false' < "${out}" 2>/dev/null)" = "true" ]; then
+                ok=1
+                break
+              fi
+              echo "::warning::page ${page} (offset ${offset}) failed: HTTP ${http_code} $(jq -c '{error, detail, errorCode, upstreamStatus}' < "${out}" 2>/dev/null | head -c 300)"
+            done
+            if [ "${ok}" != "1" ]; then
+              echo "::error::Could not read UBS page ${page} after 4 attempts. The dashboard keeps its last stored UBS data; this job retries tomorrow."
+              exit 1
+            fi
+            rows="$(jq '.rows | length' < "${out}")"
+            echo "page ${page}: offset=${offset} rows=${rows}"
+            page=$((page + 1))
+            offset=$((offset + PAGE_SIZE))
+            if [ "${rows}" -lt "${PAGE_SIZE}" ]; then
+              break
+            fi
+            sleep 3
+          done
+          if [ "${page}" -ge "${MAX_PAGES}" ] && [ "${rows}" -ge "${PAGE_SIZE}" ]; then
+            echo "::error::Hit MAX_PAGES=${MAX_PAGES} with more rows remaining — refusing to store a truncated pull. Raise MAX_PAGES."
+            exit 1
+          fi
+
+      - name: Reduce to the ingest payload
+        run: |
+          set -euo pipefail
+          # Belt and braces: re-apply the entity/metric/level filters locally so
+          # a filter the source ignored can't leak other rows into the payload.
+          jq -s --arg floor "${SERIES_FLOOR}" --arg entity "${UBS_ENTITY}" --arg metric "${UBS_METRIC}" '
+            [ .[].rows[]
+              | select(.entityName == $entity and .metric == $metric and .setType == "subcategory")
+              | select((.periodEndDate // "")[0:10] >= $floor) ]
+            | { releaseDate: (map(.releaseDate // "" | .[0:10]) | max),
+                rows: map({ setName, periodEndDate: .periodEndDate[0:10], metricValue }) }
+          ' pages/page_*.json > payload.json
+          jq -c '{ releaseDate, rows: (.rows | length), series: (.rows | map(.setName) | unique | length), firstWeek: (.rows | map(.periodEndDate) | min), lastWeek: (.rows | map(.periodEndDate) | max) }' payload.json
+          if [ "$(jq '.rows | length' payload.json)" -eq 0 ]; then
+            echo "::error::UBS pull produced zero rows after filtering."
+            exit 1
+          fi
+
+      - name: POST /api/ubs/ti-series/ingest
+        env:
+          CAPTURE_SECRET: ${{ secrets.SNAPSHOT_CAPTURE_SECRET }}
+        run: |
+          set -uo pipefail
+          resp="$(mktemp)"
+          http_code="$(curl -sS -o "${resp}" -w '%{http_code}' --max-time 60 \
+            -X POST \
+            -H "x-capture-secret: ${CAPTURE_SECRET}" \
+            -H "Content-Type: application/json" \
+            --data-binary @payload.json \
+            "${BASE_URL}/api/ubs/ti-series/ingest" || echo 000)"
+          echo "HTTP ${http_code}"
+          jq -c '.' < "${resp}" 2>/dev/null || head -c 400 "${resp}"
+          if [ "${http_code}" != "200" ] || [ "$(jq -r '.success // false' < "${resp}" 2>/dev/null)" != "true" ]; then
+            echo "::error::Ingest was rejected (status=$(jq -r '.status // "unknown"' < "${resp}" 2>/dev/null)). The dashboard keeps its last stored UBS data."
+            exit 1
+          fi
+          echo "::notice::UBS series stored: weeks $(jq -r '.firstDate' < "${resp}") → $(jq -r '.lastDate' < "${resp}") (was through $(jq -r '.previousLastDate // "n/a"' < "${resp}")), UBS release $(jq -r '.releaseDate // "n/a"' < "${resp}")."
+
+      - name: Report what the dashboard reads now
+        run: |
+          curl -sS --max-time 30 "${BASE_URL}/api/ubs/ti-series/status" \
+            | jq -c '{ origin, releaseDate, lastUbsWeek, lastUbsWeekAgeDays, seriesCount, kvUpdatedAt }' || true

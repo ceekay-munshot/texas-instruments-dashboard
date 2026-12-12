@@ -2661,6 +2661,13 @@ function tiSeriesToUbs(data) {
 // Shared pct formatter/colorer used by the trend table cells and the
 // composite receipt popover. Lifted from TrendSeriesPanel to module scope
 // — pure functions, no behavior change.
+// "2026-11-07" → "Nov 7". Used by the UBS gap-fill note in the status line.
+function fmtShortDate(iso) {
+  const d = new Date(`${String(iso).slice(0, 10)}T00:00:00Z`);
+  if (isNaN(d.getTime())) return String(iso);
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  return `${months[d.getUTCMonth()]} ${d.getUTCDate()}`;
+}
 function fmtPct(v) {
   if (v == null || !isFinite(v)) return '—';
   const sign = v > 0 ? '+' : '';
@@ -3257,6 +3264,11 @@ function TrendSeriesPanel({ vis, setVis, hiddenSub, setHiddenSub, isRateLimited,
           <span style={{color:'#4a6a8a'}}>· live as of {data.liveAsOf}</span>
           {fetchedAt && <span style={{color:'#4a6a8a'}}>· prices updated {new Date(fetchedAt).toLocaleString()}</span>}
           {isRateLimited && <span style={{color:'#7a96b8',fontStyle:'italic'}}>· update pending</span>}
+          {data.ubsFill && data.ubsFill.filledCells > 0 && (
+            <span style={{color:'#f0a84e'}} title="TI's own price feed has been unavailable since this date. Blank cells after it are filled from UBS Evidence Lab's like-for-like price index for Texas Instruments. UBS publishes a few weeks behind, so the newest periods stay blank until UBS reports them. Click a cell to see the UBS weeks used.">
+              · periods after {fmtShortDate(data.ubsFill.fillFrom)} filled from UBS Evidence Lab{data.ubsFill.lastUbsWeek ? ` · UBS data through ${fmtShortDate(data.ubsFill.lastUbsWeek)}` : ''}
+            </span>
+          )}
         </>}
       </div>
 
@@ -3370,7 +3382,9 @@ function TrendSeriesPanel({ vis, setVis, hiddenSub, setHiddenSub, isRateLimited,
                     } else if (live) {
                       cellTitle = isLiveCell ? 'Click for calculation' : 'No valid prior-period anchor yet.';
                     } else if (isFrozenSnapshot) {
-                      cellTitle = 'Click for calculation (frozen at period close)';
+                      cellTitle = cell.breakdown.latestSource === 'ubs_evidence_lab'
+                        ? 'Click for calculation (UBS Evidence Lab)'
+                        : 'Click for calculation (frozen at period close)';
                     } else {
                       cellTitle = cell?.index != null ? `index ${cell.index.toFixed(2)} · ${r.label}` : 'no data';
                     }

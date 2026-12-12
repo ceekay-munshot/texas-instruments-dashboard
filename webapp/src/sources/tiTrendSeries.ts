@@ -38,8 +38,10 @@ export type LiveCellBreakdown = {
   /** Internal/debug-only — never rendered in the customer-facing receipt.
    *  Tells us which input fed the live USD: own captured TI inventory data
    *  (`ti_inventory`) or the /api/prices distributor mirror used when no TI
-   *  inventory row exists for the representative SKU (`prices_fallback`). */
-  latestSource?: 'ti_inventory' | 'prices_fallback'
+   *  inventory row exists for the representative SKU (`prices_fallback`).
+   *  `ubs_evidence_lab` marks a cell our own data could not measure that the
+   *  UBS gap-fill overlay filled (see sources/ubsGapFill.ts). */
+  latestSource?: 'ti_inventory' | 'prices_fallback' | 'ubs_evidence_lab'
   /** Internal/debug-only — the representative SKU actually used for this
    *  cell's USD math (today + splice + anchor lookups all use the same SKU). */
   representativePartUsed?: string
