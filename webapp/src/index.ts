@@ -1313,6 +1313,11 @@ app.post('/api/ubs/ti-series/ingest', async (c) => {
     lastDate: built.lastDate,
     previousLastDate: ubsLastDate(current.series) || null,
     ignoredRows: built.ignoredRows,
+    // Points kept from the previous copy because this payload did not carry
+    // them (a partial refresh never shrinks coverage).
+    retainedPoints: built.retainedPoints,
+    storedSeriesCount: built.storedSeriesCount,
+    storedPointCount: built.storedPointCount,
   })
 })
 

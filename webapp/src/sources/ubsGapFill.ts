@@ -204,12 +204,17 @@ function median(xs: number[]): number {
 }
 
 export type UbsIngestResult =
-  | { ok: true; doc: { releaseDate: string | null; updatedAt: string; series: Record<string, UbsPoint[]> }; seriesCount: number; pointCount: number; firstDate: string; lastDate: string; ignoredRows: number }
+  | { ok: true; doc: { releaseDate: string | null; updatedAt: string; series: Record<string, UbsPoint[]> }; seriesCount: number; pointCount: number; firstDate: string; lastDate: string; ignoredRows: number; storedSeriesCount: number; storedPointCount: number; retainedPoints: number }
   | { ok: false; error: string; detail?: string }
 
 /** Validate + reduce a refresh payload into the KV doc. Strict on purpose: a
  *  bad payload (wrong metric, truncated pull, older data) is rejected so it
  *  can never replace good data. `current` is what the dashboard reads now.
+ *
+ *  The stored doc is `current` with the payload laid on top, never the
+ *  payload alone: an accepted refresh may still be partial (a series UBS left
+ *  out that day, a pull that lost a series' newest weeks), and the KV value
+ *  is replaced wholesale — so anything the payload does not carry is kept.
  *
  *  Body: { releaseDate?: 'YYYY-MM-DD', rows: [{ setName, periodEndDate,
  *  metricValue }] } — rows straight from the UBS feed, pre-filtered by the
@@ -273,10 +278,19 @@ export function buildUbsIngestDoc(
     if (pts[0][0] < firstDate) firstDate = pts[0][0]
   }
   const releaseDate = isISODate((body as any)?.releaseDate) ? (body as any).releaseDate : null
+
+  // Coverage only ever grows: keep every point the dashboard already holds
+  // that this payload does not carry (the payload wins on shared dates).
+  const stored = mergeSeries(current, series)
+  let storedPointCount = 0
+  for (const pts of Object.values(stored)) storedPointCount += pts.length
   return {
     ok: true,
-    doc: { releaseDate, updatedAt: nowISO, series },
+    doc: { releaseDate, updatedAt: nowISO, series: stored },
     seriesCount, pointCount, firstDate, lastDate, ignoredRows,
+    storedSeriesCount: Object.keys(stored).length,
+    storedPointCount,
+    retainedPoints: storedPointCount - pointCount,
   }
 }
 

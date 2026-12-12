@@ -1395,5 +1395,8 @@ Data path:
 - `POST /api/ubs/ti-series/ingest` (gated by `SNAPSHOT_CAPTURE_SECRET`) —
   validates and stores the series in KV. Truncated pulls, the wrong metric, a
   series that does not match what is already held, or data older than what the
-  dashboard has are rejected, so a bad pull never replaces good data.
+  dashboard has are rejected, so a bad pull never replaces good data. An
+  accepted pull is laid on top of what is already held (the new pull wins on
+  shared weeks), so a partial refresh — a series UBS left out that day, or one
+  that lost its newest weeks — never shrinks coverage.
 - `GET /api/ubs/ti-series/status` — what the overlay is reading now.
