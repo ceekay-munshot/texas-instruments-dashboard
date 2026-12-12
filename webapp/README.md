@@ -1348,3 +1348,55 @@ npm run dev            # wrangler pages dev on port 3000 (needs .dev.vars with M
 ```
 MOUSER_API_KEY=your-key-here
 ```
+
+### UBS Evidence Lab gap-fill (Phase 29)
+
+TI's Store API has rejected our credentials since October 2026 (OAuth 401
+`invalid_client`). The last successful full-catalog capture is **2026-10-04**,
+so trend rows ending after that date had no own-data source and rendered `—`
+(WoW from Oct 10–16, MoM from Oct-26, and the whole QTD row).
+
+Those blank cells are now filled from the same feed the pre-May-2026 history
+was built from: UBS Evidence Lab's *Electronics Distributor Inventory Monitor*,
+entity = Texas Instruments, metric = *like for like price index* (weekly,
+4-week rolling average). `src/data/historicalSeries.json` matches that feed
+point-for-point through 2026-04-11.
+
+Rules (`src/sources/ubsGapFill.ts`):
+
+- **Own data wins.** A cell that already has a value is never touched. If TI
+  access returns, the catalog/panel overlays take over on their own.
+- **Only rows ending after 2026-10-04** are eligible. Earlier rows are unchanged.
+- **Trust-or-blank.** A closed row is filled only when a UBS week sits within
+  7 days of both boundaries; the live row only when a UBS week falls inside the
+  open period. UBS publishes a few weeks behind, so the newest rows stay `—`
+  until UBS reports them.
+- **Never frozen.** The period-close snapshot does not run this overlay; UBS
+  values are recomputed from the latest series on every read.
+- Subcategories UBS has no category for (Interface, Isolation, GaN,
+  Instrumentation amps) stay `—`.
+
+Filled cells carry `breakdown.latestSource = "ubs_evidence_lab"`, the click
+receipt names the two UBS weeks used, and the status line above the table
+shows "periods after Oct 4 filled from UBS Evidence Lab · UBS data through …".
+
+Reading across the join: UBS measures distributor prices as a 4-week average,
+so a TI list-price step that our own capture booked in one week (Oct 3–9)
+reappears, spread out, in the UBS weeks that follow. Each cell is correct for
+its own period and source; do not sum weekly rows across the Oct 4 join.
+
+Data path:
+
+- `src/data/ubsTiLflSeed.json` — bundled seed, so the fill works on a cold deploy.
+- `.github/workflows/ubs-ti-series-refresh.yml` — daily. Reads the UBS rows
+  through the read-only endpoint of the `google-dash` Pages project (which
+  holds the UBS API key), reduces them, and POSTs to the ingest endpoint.
+  Nothing is written to `google-dash`; no UBS key is stored in this repo.
+- `POST /api/ubs/ti-series/ingest` (gated by `SNAPSHOT_CAPTURE_SECRET`) —
+  validates and stores the series in KV. Truncated pulls, the wrong metric, a
+  series that does not match what is already held, or data older than what the
+  dashboard has (by last week or by UBS release date) are rejected, so a bad pull never replaces good data. An
+  accepted pull is laid on top of what is already held (the new pull wins on
+  shared weeks), so a partial refresh — a series UBS left out that day, or one
+  that lost its newest weeks — never shrinks coverage.
+- `GET /api/ubs/ti-series/status` — what the overlay is reading now.

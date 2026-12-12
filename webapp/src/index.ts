@@ -38,6 +38,15 @@ import { buildWeightedSeries, applyWeightedSeriesOverride } from './sources/weig
 import { buildBroadLfl, applyBroadLflOverride, snapshotOpnPriceHistory } from './sources/likeForLikeSeries'
 import { buildPanelLfl, applyPanelGapOverride } from './sources/panelLflSeries'
 import { applyTrustOrBlank } from './sources/trustOrBlank'
+import {
+  applyUbsGapFill,
+  buildUbsIngestDoc,
+  loadUbsSeries,
+  resetUbsSeriesCache,
+  ubsLastDate,
+  UBS_FILL_FROM,
+  UBS_KV_KEY,
+} from './sources/ubsGapFill'
 import { SNAPSHOT_SCHEMA_VERSION, type Snapshot } from './data/snapshotSchema'
 import {
   PART_MAP,
@@ -1022,6 +1031,17 @@ app.get('/api/ti/trend/series', async (c) => {
     const lfl = await buildBroadLfl(c.env.TI_INVENTORY_HISTORY_DB as any)
     applyBroadLflOverride(result, lfl, liveAsOf)
   }
+  // Phase 29 — UBS Evidence Lab gap-fill. Runs LAST and only touches cells
+  // that are still blank in rows ending after the last successful TI capture
+  // (2026-10-04), so own data always wins and the pre-gap rows are unchanged.
+  // Same opt-in as the other overlays: the bare legacy path stays as it was.
+  // Deliberately absent from computeAndPersistSnapshot — UBS-filled cells are
+  // recomputed from the latest UBS series on every read, never frozen.
+  let ubsFill: ReturnType<typeof applyUbsGapFill> | null = null
+  if (useWeighted || useLfl) {
+    const ubsDoc = await loadUbsSeries(c.env.SOURCE_SNAPSHOTS_KV)
+    ubsFill = applyUbsGapFill(result, ubsDoc, liveAsOf)
+  }
   // Internal/debug counts — used during verification, not shown in customer UI.
   const sourceCounts = { ti_inventory: 0, prices_fallback: 0 }
   for (const entry of Object.values(liveSnapshot)) {
@@ -1035,6 +1055,9 @@ app.get('/api/ti/trend/series', async (c) => {
       liveAsOf: result.liveAsOf,
       columns: result.columns,
       rows: result.rows,
+      // Present when the UBS gap-fill ran; the UI shows a one-line note when
+      // filledCells > 0 so readers know which rows come from UBS.
+      ubsFill,
       _internal: {
         sourceCounts,
         fallbackSubcategories: fallbackSubs.sort(),
@@ -1209,6 +1232,93 @@ app.post('/api/ti/trend/snapshot-period', async (c) => {
     runs.push(await computeAndPersistSnapshot(env, view, dateISO))
   }
   return c.json({ success: true, date: dateISO, weighted: useWeighted, runs })
+})
+
+// ── Phase 29 — UBS Evidence Lab series for the trend gap-fill ────────────────
+//
+// GET  /api/ubs/ti-series/status — what the gap-fill overlay is reading now.
+// POST /api/ubs/ti-series/ingest — store a fresh UBS pull in KV. Called daily
+//   by .github/workflows/ubs-ti-series-refresh.yml (the Action does the fetch;
+//   the Worker only validates and stores, same split as the catalog ingest).
+//   Gated by SNAPSHOT_CAPTURE_SECRET like every other capture endpoint.
+app.get('/api/ubs/ti-series/status', async (c) => {
+  const doc = await loadUbsSeries(c.env.SOURCE_SNAPSHOTS_KV)
+  const lastUbsWeek = ubsLastDate(doc.series) || null
+  const ageDays = lastUbsWeek
+    ? Math.floor((Date.now() - Date.parse(`${lastUbsWeek}T00:00:00Z`)) / 86400000)
+    : null
+  return c.json({
+    success: true,
+    source: 'UBS Evidence Lab — Electronics Distributor Inventory Monitor',
+    entity: 'Texas Instruments',
+    metric: 'like for like price index',
+    origin: doc.origin,
+    storageConfigured: !!c.env.SOURCE_SNAPSHOTS_KV,
+    releaseDate: doc.releaseDate,
+    kvUpdatedAt: doc.updatedAt,
+    lastUbsWeek,
+    lastUbsWeekAgeDays: ageDays,
+    fillFrom: UBS_FILL_FROM,
+    seriesCount: Object.keys(doc.series).length,
+    series: Object.fromEntries(
+      Object.entries(doc.series).map(([sid, pts]) => [sid, {
+        points: pts.length,
+        firstDate: pts[0]?.[0] ?? null,
+        lastDate: pts[pts.length - 1]?.[0] ?? null,
+        lastIndex: pts[pts.length - 1]?.[1] ?? null,
+      }]),
+    ),
+  })
+})
+
+app.post('/api/ubs/ti-series/ingest', async (c) => {
+  const env = c.env
+  if (!env.SNAPSHOT_CAPTURE_SECRET) {
+    return c.json({ success: false, status: 'capture_secret_not_configured' })
+  }
+  const provided = (c.req.header('x-capture-secret') || c.req.query('secret') || '').trim()
+  const expected = (env.SNAPSHOT_CAPTURE_SECRET || '').trim()
+  if (!provided || !expected || provided !== expected) {
+    return c.json({ success: false, status: 'unauthorized' }, 401)
+  }
+  if (!env.SOURCE_SNAPSHOTS_KV) {
+    return c.json({ success: false, status: 'snapshot_storage_not_configured' })
+  }
+  let body: unknown = null
+  try { body = await c.req.json() } catch {
+    return c.json({ success: false, status: 'invalid_json' }, 400)
+  }
+  // Validate against what the dashboard reads right now (KV merged with the
+  // bundled seed) — bypass the isolate cache so a stale copy can't wave an
+  // older payload through.
+  resetUbsSeriesCache()
+  const current = await loadUbsSeries(env.SOURCE_SNAPSHOTS_KV)
+  const built = buildUbsIngestDoc(body, current.series, new Date().toISOString(), current.releaseDate)
+  if (!built.ok) {
+    return c.json({ success: false, status: built.error, detail: built.detail ?? null }, 422)
+  }
+  try {
+    await env.SOURCE_SNAPSHOTS_KV.put(UBS_KV_KEY, JSON.stringify(built.doc))
+  } catch (e: any) {
+    return c.json({ success: false, status: 'kv_write_failed', detail: String(e?.message || e).slice(0, 200) }, 500)
+  }
+  resetUbsSeriesCache()
+  return c.json({
+    success: true,
+    status: 'stored',
+    releaseDate: built.doc.releaseDate,
+    seriesCount: built.seriesCount,
+    pointCount: built.pointCount,
+    firstDate: built.firstDate,
+    lastDate: built.lastDate,
+    previousLastDate: ubsLastDate(current.series) || null,
+    ignoredRows: built.ignoredRows,
+    // Points kept from the previous copy because this payload did not carry
+    // them (a partial refresh never shrinks coverage).
+    retainedPoints: built.retainedPoints,
+    storedSeriesCount: built.storedSeriesCount,
+    storedPointCount: built.storedPointCount,
+  })
 })
 
 // Reverse map for handler use only — canonical id → legacy id (for PART_MAP).
