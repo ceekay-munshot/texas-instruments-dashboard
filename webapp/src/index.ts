@@ -1293,7 +1293,7 @@ app.post('/api/ubs/ti-series/ingest', async (c) => {
   // older payload through.
   resetUbsSeriesCache()
   const current = await loadUbsSeries(env.SOURCE_SNAPSHOTS_KV)
-  const built = buildUbsIngestDoc(body, current.series, new Date().toISOString())
+  const built = buildUbsIngestDoc(body, current.series, new Date().toISOString(), current.releaseDate)
   if (!built.ok) {
     return c.json({ success: false, status: built.error, detail: built.detail ?? null }, 422)
   }

@@ -223,6 +223,7 @@ export function buildUbsIngestDoc(
   body: unknown,
   current: Record<string, UbsPoint[]>,
   nowISO: string,
+  currentReleaseDate: string | null = null,
 ): UbsIngestResult {
   const rows = (body as any)?.rows
   if (!Array.isArray(rows) || rows.length === 0) return { ok: false, error: 'rows_missing' }
@@ -278,6 +279,13 @@ export function buildUbsIngestDoc(
     if (pts[0][0] < firstDate) firstDate = pts[0][0]
   }
   const releaseDate = isISODate((body as any)?.releaseDate) ? (body as any).releaseDate : null
+
+  // The payload wins on shared weeks, so it must not be an earlier UBS
+  // release than the one already held: a replay with the same last week
+  // passes the freshness check above yet would roll restated values back.
+  if (releaseDate && isISODate(currentReleaseDate) && releaseDate < currentReleaseDate) {
+    return { ok: false, error: 'older_release_than_current', detail: `payload is UBS release ${releaseDate}, dashboard already has ${currentReleaseDate}` }
+  }
 
   // Coverage only ever grows: keep every point the dashboard already holds
   // that this payload does not carry (the payload wins on shared dates).
